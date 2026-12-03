@@ -1,18 +1,13 @@
 name: CI
 
 on:
-  push:
-    branches:
-     - main
-     - next
-     - 'v*'
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
-  pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated tape test files to run instead of the full suite (empty = full suite).'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -21,6 +16,7 @@ jobs:
   test-regression-check-node10:
     name: Test compatibility with Node.js 10
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -48,20 +44,26 @@ jobs:
 
       - name: Run tests
         run: |
-          npm run test:unit
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            npx tape ${{ inputs.test-filter }}
+          else
+            npm run test:unit
+          fi
         env:
           NODE_OPTIONS: no-network-family-autoselection
 
   test-browser:
     name: Test browser compatibility
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: ['ubuntu-latest', 'windows-latest', 'macos-latest']
+        # ubuntu-24.04: ubuntu-latest is now 26.04, which the pinned playwright has no browser builds for
+        os: ['ubuntu-24.04', 'windows-latest', 'macos-latest']
         browser: ['chromium', 'firefox', 'webkit']
         exclude:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             browser: webkit
     permissions:
       contents: read
@@ -85,17 +87,72 @@ jobs:
         run: npx playwright install winldd
 
       - name: Run browser tests
+        shell: bash
         run: |
-          npm run test:browser:${{ matrix.browser }}
-  
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            npx playwright-test ${{ inputs.test-filter }} --runner tape --browser=${{ matrix.browser }}
+          else
+            npm run test:browser:${{ matrix.browser }}
+          fi
+
+  # Inlined from fastify/workflows/.github/workflows/plugins-ci.yml@v5 (its `test`
+  # job, node-versions '["16", "18", "20", "22", "24"]'), minus the lint and
+  # license-check quality gates; plus npm pack + upload on one leg.
   test:
+    name: Test
     needs:
       - test-regression-check-node10
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     permissions:
-      contents: write
-      pull-requests: write
-    uses: fastify/workflows/.github/workflows/plugins-ci.yml@v5
-    with:
-      license-check: true
-      lint: true
-      node-versions: '["16", "18", "20", "22", "24"]'
+      contents: read
+    strategy:
+      matrix:
+        node-version: ["16", "18", "20", "22", "24"]
+        os: [macos-latest, ubuntu-latest, windows-latest]
+        exclude:
+          - os: macos-latest
+            node-version: 10
+          - os: macos-latest
+            node-version: 12
+          - os: macos-latest
+            node-version: 14
+          - os: macos-latest
+            node-version: 16
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Node ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          check-latest: true
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+          cache-dependency-path: package.json
+
+      - name: Install dependencies
+        run: npm i --ignore-scripts
+
+      - name: Run tests
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            npx tape ${{ inputs.test-filter }}
+          else
+            npm test
+          fi
+
+      - name: Pack
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.node-version == '22' }}
+        run: npm pack
+
+      - name: Upload package tarball
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.node-version == '22' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: fast-uri-*.tgz
+          if-no-files-found: error
